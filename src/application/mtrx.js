@@ -451,8 +451,40 @@ class MTRX {
 		});
 	}
 
+	getMediaDownloadUrl(url) {
+		if (!url) return url;
+
+		try {
+			var mediaUrl = new URL(url);
+			var activeServerUrl = this.baseSdkUrl || this.baseUrl;
+
+			if (
+				mediaUrl.hostname !== "matrix.pocketnet.app" ||
+				!mediaUrl.pathname.startsWith("/_matrix/media/") ||
+				!activeServerUrl
+			) {
+				return url;
+			}
+
+			var activeServer = new URL(activeServerUrl);
+
+			if (!/^matrix(?:\.\d+)?\.pocketnet\.app$/i.test(activeServer.hostname)) {
+				return url;
+			}
+
+			mediaUrl.protocol = activeServer.protocol;
+			mediaUrl.host = activeServer.host;
+
+			return mediaUrl.toString();
+		} catch (e) {
+			return url;
+		}
+	}
+
 	download(url) {
 		if (!url) return Promise.reject("url _is_empty");
+
+		url = this.getMediaDownloadUrl(url);
 
 		// Function to download the file
 		var dlFile = () => {
