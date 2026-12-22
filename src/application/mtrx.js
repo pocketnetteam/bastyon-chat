@@ -267,9 +267,17 @@ class MTRX {
 			}
 		}
 
+		// v6 caches could hold events with a stale `decrypted: {}` written into
+		// the raw event, which rendered them empty forever; drop that cache
+		try {
+			window.indexedDB.deleteDatabase(
+				"matrix-js-sdk:matrix-js-sdk-v6:" + this.credentials.username
+			);
+		} catch (e) {}
+
 		var store = new sdk.IndexedDBStore({
 			indexedDB: window.indexedDB,
-			dbName: "matrix-js-sdk-v6:" + this.credentials.username,
+			dbName: "matrix-js-sdk-v7:" + this.credentials.username,
 			localStorage: window.localStorage
 		});
 
@@ -443,8 +451,40 @@ class MTRX {
 		});
 	}
 
+	getMediaDownloadUrl(url) {
+		if (!url) return url;
+
+		try {
+			var mediaUrl = new URL(url);
+			var activeServerUrl = this.baseSdkUrl || this.baseUrl;
+
+			if (
+				mediaUrl.hostname !== "matrix.pocketnet.app" ||
+				!mediaUrl.pathname.startsWith("/_matrix/media/") ||
+				!activeServerUrl
+			) {
+				return url;
+			}
+
+			var activeServer = new URL(activeServerUrl);
+
+			if (!/^matrix(?:\.\d+)?\.pocketnet\.app$/i.test(activeServer.hostname)) {
+				return url;
+			}
+
+			mediaUrl.protocol = activeServer.protocol;
+			mediaUrl.host = activeServer.host;
+
+			return mediaUrl.toString();
+		} catch (e) {
+			return url;
+		}
+	}
+
 	download(url) {
 		if (!url) return Promise.reject("url _is_empty");
+
+		url = this.getMediaDownloadUrl(url);
 
 		// Function to download the file
 		var dlFile = () => {
@@ -555,7 +595,7 @@ class MTRX {
 
 			if (message.event.type === "m.reaction") {
 				this.core.store.dispatch("FETCH_EVENTS");
-				this.core.store.commit("UPDATE_TIMESTAMP", Date.now());
+				this.core.store.commit("REACTIONS_UPDATED");
 				return;
 			}
 
@@ -571,6 +611,14 @@ class MTRX {
 				if (m_chat && this.core.pcrypto.rooms[message.event.room_id])
 					this.core.notifier.event(message, m_chat);
 			}
+		});
+
+		// A removed reaction arrives as a redaction; the SDK drops it from
+		// room.relations before emitting Room.redaction
+		this.client.on("Room.redaction", () => {
+			if (!this.chatsready) return;
+
+			this.core.store.commit("REACTIONS_UPDATED");
 		});
 
 		this.client.on("RoomMember.typing", (event, member) => {
@@ -655,7 +703,7 @@ class MTRX {
 		if (!window.cordova) return;
 
 		var savedToken;
-		if (localStorage) savedToken = localStorage.getItem("fcmtoken5");
+		if (localStorage) savedToken = localStorage.getItem("fcmtoken7");
 		if (savedToken && this.client.setPusher) {
 			var appName = "pocketnet";
 			var pusherData = {
@@ -681,7 +729,8 @@ class MTRX {
 
 			this.client.setPusher(pusherData).then(
 				() => {
-					localStorage.removeItem("fcmtoken5");
+					localStorage.removeItem("fcmtoken7");
+					localStorage.removeItem("fcmtoken7time");
 				},
 				err => {
 					console.log(err);
@@ -1344,125 +1393,69 @@ class MTRX {
 		});
 	}
 
-	getReactionsForMessage(messageEvent) {
-		if (!messageEvent) {
-			return [];
-		}
+	getReactionRelations(messageEvent) {
+		if (!messageEvent?.event?.content) return null;
 
-		const messageId = messageEvent.getId();
-		const roomId = messageEvent.event?.room_id || messageEvent.getRoomId?.();
+		const roomId = messageEvent.getRoomId?.() || messageEvent.event.room_id;
+		const room = roomId && this.client.getRoom(roomId);
 
-		if (!roomId || !messageId) {
-			return [];
-		}
+		if (!room || !room.relations) return null;
 
-		const room = this.client.getRoom(roomId);
-		if (!room) {
-			return [];
-		}
-
-		try {
-			if (
-				messageEvent.getRelation &&
-				typeof messageEvent.getRelation === "function"
-			) {
-				const relations = messageEvent.getRelation("m.annotation");
-				if (relations) {
-					const reactionEvents = relations.getEvents?.();
-					if (reactionEvents && reactionEvents.length) {
-						return this._processReactionEvents(reactionEvents);
-					}
-				}
-			}
-		} catch (e) {}
-
-		try {
-			const timelineSet =
-				room.getUnfilteredTimelineSet?.() ||
-				room.getLiveTimeline?.().getTimelineSet?.();
-			if (timelineSet && timelineSet.relations) {
-				const relations = timelineSet.relations.getChildEventsForEvent?.(
-					messageId,
-					"m.annotation",
-					"m.reaction"
-				);
-				if (relations) {
-					const reactionEvents = relations.getRelations?.() || [];
-					if (reactionEvents.length) {
-						return this._processReactionEvents(reactionEvents);
-					}
-				}
-			}
-		} catch (e) {}
-
-		const reactionEvents = [];
-
-		try {
-			const timelines =
-				room.getTimelines?.() || [room.getLiveTimeline?.()].filter(Boolean);
-
-			for (const timeline of timelines) {
-				const events = timeline.getEvents?.() || [];
-				for (const event of events) {
-					if (
-						event.getType?.() === "m.reaction" &&
-						event.event?.content?.["m.relates_to"]?.event_id === messageId &&
-						!event.isRedacted?.()
-					) {
-						reactionEvents.push(event);
-					}
-				}
-			}
-		} catch (e) {
-			console.warn("Failed to get reactions from timelines:", e);
-		}
-
-		return this._processReactionEvents(reactionEvents);
+		// Reactions target the original event, also when the message was edited
+		return room.relations.getChildEventsForEvent(
+			this.clearEventId(messageEvent),
+			"m.annotation",
+			"m.reaction"
+		);
 	}
 
-	_processReactionEvents(reactionEvents) {
-		if (!reactionEvents || !Array.isArray(reactionEvents)) {
-			return [];
-		}
+	/** Emoji of the newest reaction on the message, for the chat list preview */
+	getLastReaction(messageEvent) {
+		const events =
+			this.getReactionRelations(messageEvent)?.getRelations?.() || [];
 
-		const grouped = {};
+		const last = events.reduce((newest, event) => {
+			if (event.isRedacted()) return newest;
 
-		reactionEvents.forEach(event => {
-			try {
+			return !newest || event.getTs() > newest.getTs() ? event : newest;
+		}, null);
+
+		return last?.getRelation?.()?.key || null;
+	}
+
+	getReactionsForMessage(messageEvent) {
+		const relations = this.getReactionRelations(messageEvent);
+
+		const sorted = relations?.getSortedAnnotationsByKey?.() || [];
+		const result = [];
+
+		sorted.forEach(([emoji, events]) => {
+			const reaction = {
+				emoji,
+				count: 0,
+				users: [],
+				myReaction: null
+			};
+
+			events.forEach(event => {
 				if (event.isRedacted?.()) return;
 
-				const emoji = event.event?.content?.["m.relates_to"]?.key;
-
-				if (!emoji) return;
-
-				if (!grouped[emoji]) {
-					grouped[emoji] = {
-						emoji: emoji,
-						count: 0,
-						users: [],
-						myReaction: null
-					};
-				}
-
 				const sender = event.getSender?.();
-				const reactionEventId = event.getId?.();
 
-				if (!sender || !reactionEventId) return;
+				// One vote per user per emoji
+				if (!sender || reaction.users.some(user => user.id === sender))
+					return;
 
-				grouped[emoji].count++;
-				grouped[emoji].users.push({
-					id: sender,
-					reactionEventId: reactionEventId
-				});
+				reaction.users.push({ id: sender, reactionEventId: event.getId() });
+				reaction.count++;
 
-				if (this.me(sender)) {
-					grouped[emoji].myReaction = reactionEventId;
-				}
-			} catch (e) {}
+				if (this.me(sender)) reaction.myReaction = event.getId();
+			});
+
+			if (reaction.count) result.push(reaction);
 		});
 
-		const result = Object.values(grouped).sort((a, b) => b.count - a.count);
-		return result;
+		return result.sort((a, b) => b.count - a.count);
 	}
 }
 

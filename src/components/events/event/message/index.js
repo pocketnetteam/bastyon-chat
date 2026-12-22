@@ -232,6 +232,10 @@ export default {
 
 			var content = bc.pbody || bc.body || "";
 
+			var transfer = f.parseTransfer(content);
+
+			if (transfer) return f.transferUrl(transfer);
+
 			if (
 				window.findAndReplaceLinkClear &&
 				(typeof content === "string" || content instanceof String)
@@ -441,7 +445,8 @@ export default {
 		},
 
 		reactions: function () {
-			// Dependency on reactionUpdateTrigger to force re-computation
+			// Recompute when any reaction is added or redacted
+			this.$store.state.reactionsVersion;
 			this.reactionUpdateTrigger;
 
 			if (!this.origin || this.preview || this.fromreference) {
@@ -471,42 +476,35 @@ export default {
 			return reactions;
 		},
 
+		// The bubble the reactions badge hangs off; one per message, the lowest
+		// bubble wins when a text comes with a link card
+		reactionsHost: function () {
+			if (!this.reactions.length) return null;
+
+			const msgtype = this.content.msgtype;
+
+			if (!this.streamMode && this.urlpreview) return "link";
+
+			if (
+				this.streamMode ||
+				((msgtype === "m.text" || msgtype === "m.encrypted") &&
+					this.textWithoutLinks)
+			)
+				return "text";
+
+			if (msgtype === "m.image") return "image";
+			if (msgtype === "m.audio") return "audio";
+			if (this.file) return "file";
+
+			return null;
+		},
+
 		quickReactionEmojis: function () {
 			return ["👍", "❤️", "🔥", "👎", "😊", "👏"];
 		}
 	},
 
-	mounted() {
-		if (this.origin) {
-			console.log(
-				"Adding listener to origin:",
-				this.origin.getId ? this.origin.getId() : "no-id"
-			);
-			this.origin.on("Event.relations", this.onEventRelationsChange);
-			// Also listen for local re-dating or property changes
-			this.origin.on("MatrixEvent.relations", this.onEventRelationsChange);
-		}
-	},
-
-	beforeDestroy() {
-		if (this.origin) {
-			this.origin.removeListener(
-				"Event.relations",
-				this.onEventRelationsChange
-			);
-			this.origin.removeListener(
-				"MatrixEvent.relations",
-				this.onEventRelationsChange
-			);
-		}
-	},
-
 	methods: {
-		onEventRelationsChange(e) {
-			console.log("Event.relations triggered!", e);
-			this.reactionUpdateTrigger++;
-		},
-
 		gotoreference: function () {
 			var id = this.reference.getId();
 

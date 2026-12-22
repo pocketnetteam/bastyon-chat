@@ -83,7 +83,7 @@ export default {
 		urltype: function () {
 			if (!this.url) return "empty";
 
-			if (this.url.indexOf("embedVideo.php") > -1) {
+			if (this.url.indexOf("embedVideo.php") > -1 || this.url.indexOf("embedVideo.html") > -1) {
 				return "video";
 			}
 
